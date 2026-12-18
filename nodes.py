@@ -1,0 +1,312 @@
+"""NG8 finishing tools for ComfyUI, silent GIFs and optional video sound."""
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
+import torch
+import folder_paths
+
+MODES = ["Loop repair", "Smooth", "Slow motion", "Export only"]
+
+
+def interpolate(engine, frames, factor):
+    import nodes
+    if engine is None:
+        raise ValueError("Connect (Down)load RIFE TensorRT Model to engine or select Export only.")
+    cls = nodes.NODE_CLASS_MAPPINGS.get("AutoRifeTensorrt")
+    if cls is None:
+        raise RuntimeError("Install or enable ComfyUI-RIFE-TensorRT-Auto.")
+    fn = getattr(cls(), cls.FUNCTION)
+    result = fn(frames=frames, rife_trt_model=engine, multiplier=factor,
+                clear_cache_after_n_frames=100, keep_model_loaded=False)
+    if isinstance(result, dict):
+        result = result["result"]
+    out = result[0]
+    expected = (len(frames)-1)*factor + 1
+    if len(out) != expected:
+        raise ValueError(f"Expected {expected} RIFE frames, received {len(out)}. Check TensorRT version.")
+    return out.to(frames)
+
+
+def deduplicate(images, threshold):
+    if not threshold:
+        return images
+    keep = [0]
+    step = max(1, min(images.shape[1:3])//192)
+    small = images[:, ::step, ::step, :3]
+    for i in range(1, len(images)):
+        if (small[i]-small[keep[-1]]).abs().mean().item()*255 > threshold:
+            keep.append(i)
+    print(f"[NG8] Kept {len(keep)} of {len(images)} source frames")
+    return images[keep]
+
+
+def finish(images, fps, mode, bridge_frames, multiplier, duplicate_threshold, engine):
+    if not len(images) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected a video with frames and a positive frame rate.")
+    duration = len(images)/fps
+    frames = deduplicate(images, duplicate_threshold)
+    if mode == "Export only":
+        out, seconds = frames, duration
+    elif len(frames)<2:
+        raise ValueError("Need two frames. Lower duplicate_threshold or choose a longer clip.")
+    elif mode == "Loop repair":
+        pair = frames[[-1,0]]
+        bridge = interpolate(engine, pair, bridge_frames+1)[1:-1]
+        out = torch.cat([frames, bridge], dim=0)
+        seconds = duration + bridge_frames/(len(frames)/duration)
+    else:
+        out = interpolate(engine, frames, multiplier)
+        seconds = duration * (multiplier if mode == "Slow motion" else 1)
+    rate = len(out)/seconds
+    if not 1 <= rate <= 120:
+        raise ValueError(f"Output {rate:.2f} fps outside 1–120. Reduce multiplier or duplicate threshold.")
+    print(f"[NG8] {mode}: {len(out)} frames at {rate:.5f} fps, {seconds:.3f} s")
+    return out, rate
+
+
+def _ng8_match(out, bridge, exposure, contrast, color, strength, settle):
+    import numpy as np
+    from PIL import Image
+    if not strength or not (exposure or contrast or color):
+        return out
+    settle = min(settle, len(out)-bridge-2)
+    if settle < 0:
+        return out
+    h, w = out.shape[1:3]
+    rows, cols = (5, 3) if h > w*1.2 else ((3, 5) if w > h*1.2 else (4, 4))
+    weights = np.array([.2126,.7152,.0722], dtype=np.float32)
+    def stats(rgb):
+        y = (rgb*weights).sum(axis=2)
+        cells = []
+        for row in np.array_split(y,rows):
+            cells.append([[cell.mean(),cell.std()] for cell in np.array_split(row,cols,axis=1)])
+        return y, np.array(cells,dtype=np.float32), rgb.mean(axis=(0,1))-y.mean()
+    def expand(a):
+        return np.asarray(Image.fromarray(a).resize((w,h), Image.Resampling.BILINEAR))
+    def get(i):
+        return out[i,...,:3].detach().float().cpu().numpy()
+    _, left, lc = stats(get(-bridge-1))
+    _, right, rc = stats(get(settle))
+    # 'out' is freshly concatenated by finish(), never the source tensor.
+    for i in range(-bridge,settle):
+        t = (i+bridge+1)/(bridge+settle+1)
+        rgb = get(i)
+        y, cur, chroma = stats(rgb)
+        target = left*(1-t)+right*t
+        dy = np.zeros_like(y)
+        if exposure:
+            dy += expand(np.clip(target[:,:,0]-cur[:,:,0],-.035,.035))
+        if contrast:
+            gain = (target[:,:,1]+.012)/(cur[:,:,1]+.012)
+            dy += (y-expand(cur[:,:,0]))*(expand(np.clip(gain,.90,1.18))-1)
+        dc = np.clip(lc*(1-t)+rc*t-chroma,-.016,.016) if color else 0.
+        changed = np.clip(rgb+strength*(dy[:,:,None]+dc),0,1)
+        out[i,...,:3] = torch.from_numpy(changed).to(out)
+    return out
+
+
+def ng8_auto_threshold(images):
+    import numpy as np
+    n = len(images)
+    if n < 12:
+        return 0.0
+    step = max(1, min(images.shape[1:3]) // 192)
+    sample = images[:, ::step, ::step, :3].detach().float().cpu().numpy()
+    def distance(i, j):
+        return float(np.abs(sample[i]-sample[j]).mean()) * 255
+    d = np.array([distance(i,i-1) for i in range(1,n)])
+    if not np.isfinite(d).all():
+        return 0.0
+    ordered = np.sort(d)
+    candidates = []
+    for k in range(max(4,n//12),len(d)-3):
+        low, high = ordered[k-1:k+1]
+        if low > 12 or high < max(.2,low*1.65):
+            continue
+        if np.median(ordered[:k]) > 4 or np.median(ordered[k:]) < max(1., 5*low/3, 4*np.median(ordered[:k])):
+            continue
+        threshold = min(15.,round(float(low+.30*(high-low)),1))
+        if not low < threshold < high:
+            continue
+        repeats = d <= threshold
+        # Check the rarer event for recurring cadence across the clip.
+        events = np.flatnonzero(repeats if k <= len(d)/2 else ~repeats)
+        spacing = np.diff(events)
+        period = np.median(spacing)
+        if period < 2 or period > 12 or events[-1]-events[0] < .65*(n-1):
+            continue
+        if np.mean(np.abs(spacing-period)<=max(.5,period*.25)) < .80:
+            continue
+        if k <= len(d)/2 and low > 1.0:
+            continue
+        # Compare with last retained image as in the manual filter.
+        last = 0
+        for i, repeated in enumerate(repeats,1):
+            if (distance(i,last) <= threshold) != repeated:
+                break
+            if not repeated:
+                last = i
+        else:
+            candidates.append((float((high-low)/(low+1)),threshold))
+    return max(candidates)[1] if candidates else 0.0
+
+
+class NG8Finish:
+    CATEGORY = "NG8/Video"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE","FLOAT","AUDIO")
+    RETURN_NAMES = ("images","fps","audio")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{
+            "images":("IMAGE",), "fps":("FLOAT",{"forceInput":True}),
+            "mode":(MODES,),
+            "bridge_frames":("INT",{"default":4,"min":1,"max":32,"tooltip":"Only for Loop repair. Adds this many interior frames."}),
+            "multiplier":("INT",{"default":2,"min":2,"max":8,"tooltip":"Smooth or Slow motion only."}),
+            "duplicate_threshold":("FLOAT",{"default":0.0,"min":0.0,"max":50.0,"step":0.1,"tooltip":"0 disables. Mean RGB difference on 0–255 scale. Retimes survivors evenly."}),
+            "keep_audio":("BOOLEAN",{"default":False,"tooltip":"Slow motion is muted. Loop repair pads the bridge with silence."})
+        },"optional":{"engine":("RIFE_TRT_MODEL",{"lazy":True}),"audio":("AUDIO",),
+            "match_exposure":("BOOLEAN",{"default":False}),
+            "match_contrast":("BOOLEAN",{"default":False}),
+            "match_color":("BOOLEAN",{"default":False,"tooltip":"Reduce color casts near the seam."}),
+            "match_strength":("FLOAT",{"default":0.75,"min":0.,"max":1.,"step":0.05}),
+            "settle_frames":("INT",{"default":7,"min":0,"max":24,"tooltip":"Opening frames to correct after the bridge. Zero changes only the bridge."}),
+            "duplicate_mode":(["Manual", "Recommend", "Auto"], {
+                "default":"Manual",
+                "tooltip":"Manual uses duplicate_threshold. Recommend prints the suggestion and leaves frames intact. Auto applies a confident suggestion or keeps all frames."})}}
+
+    def check_lazy_status(self, mode, **kwargs):
+        return ["engine"] if mode != "Export only" and "engine" in kwargs and kwargs["engine"] is None else []
+
+    def run(self, images, fps, mode, bridge_frames, multiplier, duplicate_threshold,
+            keep_audio, engine=None, audio=None, match_exposure=False,
+            match_contrast=False, match_color=False, match_strength=0.75, settle_frames=7,
+            duplicate_mode="Manual"):
+        if duplicate_mode != "Manual":
+            suggestion = ng8_auto_threshold(images)
+            duplicate_threshold = suggestion if duplicate_mode == "Auto" else 0.0
+            label = f"{suggestion:.1f}" if suggestion else "no clear repeat pattern"
+            print(f"[NG8] {duplicate_mode}: suggested threshold {label}, applied {duplicate_threshold:.1f}")
+        out, rate = finish(images, fps, mode, bridge_frames, multiplier, duplicate_threshold, engine)
+        if mode == "Loop repair":
+            out = _ng8_match(out, bridge_frames, match_exposure, match_contrast,
+                             match_color, match_strength, settle_frames)
+        sound = None
+        if keep_audio and audio is not None and mode != "Slow motion":
+            sr = audio["sample_rate"]
+            count = round(len(out)/rate*sr)
+            wav = audio["waveform"][..., :min(count, round(len(images)/fps*sr))]
+            sound = dict(audio, waveform=torch.nn.functional.pad(wav,(0,count-wav.shape[-1])))
+        return out, float(rate), sound
+
+def gif_file(images, fps, limit_mb, max_side, gif_fps, directory, prefix="NG8_Loop", comment=""):
+    raw = comment.encode("utf-8")
+    extension = b""
+    if raw:
+        chunks = [raw[i:i+255] for i in range(0, len(raw), 255)]
+        extension = b"!" + bytes([254]) + b"".join(bytes([len(c)])+c for c in chunks) + bytes([0])
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        try:
+            import imageio_ffmpeg
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+        except ImportError:
+            raise RuntimeError("Add ffmpeg to PATH or install imageio-ffmpeg in ComfyUI's Python.")
+    n,h,w,_ = images.shape
+    cap = int(limit_mb*1_000_000)
+    side = min(max_side,max(w,h))
+    if n < 1 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("GIF export requires frames and a positive, finite fps.")
+    target = min(fps,gif_fps)
+    # Avoid empty output when converting a very short clip.
+    if n*target/fps < 1:
+        target = min(50, fps)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        path = Path(temp)/"loop.gif"
+        for attempt in range(15):
+            width,height = [max(1,round(v*side/max(w,h))) for v in (w,h)]
+            chain = (f"fps={target:.9f}:round=near:eof_action=pass,scale={width}:{height}:flags=lanczos,split[a][b];"
+                     "[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=4")
+            cmd = [ff,"-v","error","-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{w}x{h}",
+                   "-framerate",f"{fps:.9f}","-i","pipe:0","-filter_complex",chain,
+                   "-loop","0","-final_delay",str(round(100/target)),str(path)]
+            with tempfile.TemporaryFile() as log:
+                with subprocess.Popen(cmd,stdin=subprocess.PIPE,stderr=log) as proc:
+                    try:
+                        for frame in images:
+                            proc.stdin.write((frame[...,:3].clamp(0,1)*255).round().byte().cpu().numpy().tobytes())
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    if proc.wait():
+                        log.seek(0)
+                        raise RuntimeError(log.read().decode(errors="replace")[-1500:])
+            size = path.stat().st_size + len(extension)
+            if 0 < size < cap:
+                if extension:
+                    data = path.read_bytes()
+                    if data[:6] != b"GIF89a" or data[-1:] != b";":
+                        raise ValueError("Unexpected GIF file format")
+                    pos = 13 + (3 * (2 << (data[10] & 7)) if data[10] & 128 else 0)
+                    path.write_bytes(data[:pos]+extension+data[pos:])
+                result = Path(directory)/(prefix+"_"+uuid.uuid4().hex[:12]+".gif")
+                os.replace(path,result)
+                print(f"[NG8] {result} | {width}x{height} | {size:,} bytes")
+                return result
+            if side <= 32:
+                break
+            side = max(32, int(side*min(.96, .97*math.sqrt(cap/max(1,size)))))
+    raise ValueError("GIF did not fit. Lower GIF frame rate or shorten the clip.")
+
+
+class NG8Gif:
+    OUTPUT_NODE = True
+    CATEGORY = "NG8/Video"
+    FUNCTION = "save"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("saved_path",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "images": ("IMAGE",), "fps": ("FLOAT", {"forceInput": True}),
+            "save_gif": ("BOOLEAN", {"default": True}),
+            "limit_mb": ("FLOAT", {"default": 15.0, "min": 0.1, "max": 500, "step": 0.1}),
+            "max_side": ("INT", {"default": 960, "min": 64, "max": 4096}),
+            "gif_fps": ("INT", {"default": 24, "min": 1, "max": 50}),
+        }, "optional": {
+            "filename_prefix": ("STRING", {"default": "NG8/NG8_Loop"}),
+            "embed_metadata": ("BOOLEAN", {"default": False}),
+            "creator": ("STRING", {"default": ""}),
+            "copyright": ("STRING", {"default": ""}),
+            "description": ("STRING", {"default": ""}),
+        }}
+
+    def save(self, images, fps, save_gif, limit_mb, max_side, gif_fps,
+             filename_prefix="NG8/NG8_Loop", embed_metadata=False,
+             creator="", copyright="",
+             description=""):
+        if not save_gif:
+            return {"ui": {"images": []}, "result": ("",)}
+        root = Path(folder_paths.get_output_directory()).resolve()
+        parts = filename_prefix.strip().replace(chr(92), "/").split("/")
+        if any(not p or p in (".", "..") or p.endswith((" ", ".")) or
+               any(c in '<>:"|?*' or ord(c)<32 for c in p) for p in parts):
+            raise ValueError("Use a relative filename prefix such as NG8/Giggle")
+        directory = root.joinpath(*parts[:-1]).resolve()
+        directory.relative_to(root)
+        directory.mkdir(exist_ok=True, parents=True)
+        fields = (("Creator", creator), ("Copyright", copyright), ("Description", description))
+        comment = "\n".join(f"{key}: {val.strip()}" for key,val in fields if val.strip()) if embed_metadata else ""
+        path = gif_file(images, fps, limit_mb, max_side, gif_fps, directory, parts[-1], comment)
+        preview = {"filename": path.name, "subfolder": "/".join(directory.relative_to(root).parts), "type": "output"}
+        return {"ui": {"images": [preview], "animated": [True]}, "result": (str(path),)}
+
+NODE_CLASS_MAPPINGS={"NG8Finish":NG8Finish,"NG8Gif":NG8Gif}
+NODE_DISPLAY_NAME_MAPPINGS={"NG8Finish":"NG8 Video Finishing","NG8Gif":"NG8 Save GIF Under Limit"}
